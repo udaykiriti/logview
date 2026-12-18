@@ -44,6 +44,9 @@ struct Ui {
     std::size_t first_line = 0, last_line = 0;  // lines on screen, for the minimap
     std::size_t last_rows = 0;
     char goto_buf[24] = "";
+    char time_buf[40] = "";
+    std::string time_error;            // "go to time" found nothing
+    std::string notice;                // e.g. "log rotated", shown in the status line
     Matcher hl;                        // the filter again, with match positions, for highlighting
     std::string open_error;
 };
@@ -198,6 +201,10 @@ void draw(LogDoc& doc, Ui& ui, const std::string& path) {
             ImGui::SetClipboardText(std::string(doc.line(ui.sel)).c_str());
     }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_G)) ImGui::OpenPopup("goto");
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_T)) {
+        ui.time_error.clear();
+        ImGui::OpenPopup("gototime");
+    }
     if (doc.filtering() && doc.match_count() > 0 && ImGui::IsKeyPressed(ImGuiKey_F3)) {
         const std::size_t at = ui.sel == SIZE_MAX ? 0 : ui.sel;
         std::size_t r = io.KeyShift ? doc.match_row_from(at) : doc.match_row_from(ui.sel == SIZE_MAX ? 0 : at + 1);
@@ -217,6 +224,28 @@ void draw(LogDoc& doc, Ui& ui, const std::string& path) {
         }
         ImGui::EndPopup();
     }
+    if (ImGui::BeginPopup("gototime")) {
+        ImGui::TextUnformatted("Go to time: HH:MM[:SS], or with a date: 2026-12-18 13:31");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(300);
+        if (ImGui::InputText("##time", ui.time_buf, sizeof ui.time_buf, ImGuiInputTextFlags_EnterReturnsTrue)) {
+            // A time alone means that time on the day being looked at.
+            const std::size_t ref = ui.sel < lines ? ui.sel : ui.first_line;
+            std::optional<Stamp> context;
+            if (ref < lines)
+                for (std::size_t k = ref; k < lines && k < ref + 1000 && !context; ++k) context = parse_stamp(doc.line(k));
+            const auto target = parse_user_time(ui.time_buf, context);
+            const auto line = target ? find_time(doc, *target) : std::nullopt;
+            if (line) {
+                jump_to_line(doc, ui, *line);
+                ImGui::CloseCurrentPopup();
+            } else {
+                ui.time_error = target ? "no line at or after that time" : "type a time like 13:31 or 13:31:05";
+            }
+        }
+        if (!ui.time_error.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", ui.time_error.c_str());
+        ImGui::EndPopup();
+    }
 
     const bool only = showing_matches(doc, ui);
     const std::size_t rows = only ? doc.match_count() : lines;
@@ -233,11 +262,15 @@ void draw(LogDoc& doc, Ui& ui, const std::string& path) {
     ImGui::TextDisabled("(?)");
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Ctrl+F  filter\nF3 / Shift+F3  next / previous match\nCtrl+E / Ctrl+Shift+E  next / previous error\n"
-                          "Ctrl+G  go to line\nCtrl+C  copy selected line\nDouble-click a match  show it in context\n"
+                          "Ctrl+G  go to line\nCtrl+T  go to time\nCtrl+C  copy selected line\nDouble-click a match  show it in context\n"
                           "End  follow the end of the file\nDrop a file on the window to open it");
     if (!doc.filter_error().empty()) {
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "regex: %s", doc.filter_error().c_str());
+    }
+    if (!ui.notice.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.55f, 0.75f, 1, 1), "%s", ui.notice.c_str());
     }
     if (!ui.open_error.empty()) {
         ImGui::SameLine();
@@ -349,6 +382,13 @@ int main(int argc, char** argv) {
                 if (ui.redraw) glfwPostEmptyEvent();  // a scroll set last frame is applied on the next one
                 ui.redraw = false;
                 glfwWaitEventsTimeout(0.5);  // redraw on input or new data, not at vsync
+                if (doc.rotated()) {  // the log was rotated by rename: follow the new file at the path
+                    if (doc.open(path).empty()) {
+                        ui.sel = SIZE_MAX;
+                        ui.follow = true;
+                        ui.notice = "log rotated: now showing the new file";
+                    }
+                }
                 if (!g_dropped.empty()) {
                     if (const std::string err = doc.open(g_dropped); err.empty()) {
                         path = g_dropped;
@@ -357,6 +397,7 @@ int main(int argc, char** argv) {
                         ui.sel = SIZE_MAX;
                         ui.follow = true;
                         ui.open_error.clear();
+                        ui.notice.clear();
                     } else {
                         ui.open_error = err;
                         doc.open(path);  // keep showing the old file
