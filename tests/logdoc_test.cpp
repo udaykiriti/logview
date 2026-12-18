@@ -95,8 +95,39 @@ int main() {
         assert(d.line(0) == "new");
     }
 
+    // Per-block level and match counts, and looking matches up by line.
+    append(p, "x ERROR boom\nWARN: slow\nok\nFATAL\n");
+    wait_for(d, [&] { return d.line_count() == 5; });
+    {
+        auto l = d.lock();
+        assert(d.blocks().size() == 1 && d.blocks()[0].errors == 2 && d.blocks()[0].warnings == 1);
+    }
+    d.set_filter({"o", false, false});
+    wait_for(d, [&] { return d.filtered_lines() == 5; });
+    {
+        auto l = d.lock();
+        assert(d.blocks()[0].matches == 3);  // boom, slow, ok
+        assert(d.match_row_from(0) == 0 && d.match_row_from(2) == 1 && d.match_row_from(4) == 3);
+        assert(!d.is_match(0) && d.is_match(3) && !d.is_match(4));
+    }
+
     d.close();
     fs::remove(p);
+
+    assert(line_level("2026 [ERROR] x") == 2 && line_level("WARN then CRIT") == 2 && line_level("[WARN]") == 1);
+    assert(line_level("error, warning") == 0 && line_level(std::string(300, ' ') + "ERROR") == 0);
+
+    // Match positions for highlighting.
+    Matcher m;
+    assert(m.set({"ab", false, false}, true).empty());
+    assert((m.find("xxabyab", 0) == std::pair<std::size_t, std::size_t>{2, 2}));
+    assert((m.find("xxabyab", 3) == std::pair<std::size_t, std::size_t>{5, 2}));
+    assert(m.find("xxabyab", 6).first == std::string_view::npos);
+    m.set({"AB", false, true}, true);
+    assert(m.find("xxabyab", 0).first == 2);
+    m.set({"[0-9]+ms", true, false}, true);
+    assert((m.find("took 120ms, then 7ms", 0) == std::pair<std::size_t, std::size_t>{5, 5}));
+    assert((m.find("took 120ms, then 7ms", 10) == std::pair<std::size_t, std::size_t>{17, 3}));
     LogDoc missing;
     assert(!missing.open("/nonexistent/x.log").empty());
     assert(!missing.open("/tmp").empty());  // a directory

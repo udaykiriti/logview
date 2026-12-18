@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <thread>
 #include <vector>
 
@@ -34,12 +35,12 @@ public:
     Matcher& operator=(const Matcher&) = delete;
     ~Matcher() { reset(); }
 
-    // Returns an error message, empty on success.
-    std::string set(const FilterSpec& s) {
+    // Returns an error message, empty on success. positions: find() is needed, not only match().
+    std::string set(const FilterSpec& s, bool positions = false) {
         reset();
         spec_ = s;
         if (!s.regex || s.text.empty()) return {};
-        const int rc = regcomp(&re_, s.text.c_str(), REG_EXTENDED | REG_NOSUB | (s.icase ? REG_ICASE : 0));
+        const int rc = regcomp(&re_, s.text.c_str(), REG_EXTENDED | (positions ? 0 : REG_NOSUB) | (s.icase ? REG_ICASE : 0));
         if (rc != 0) {
             char msg[256];
             regerror(rc, &re_, msg, sizeof msg);
@@ -64,6 +65,26 @@ public:
         return std::search(line.begin(), line.end(), t.begin(), t.end(), eq) != line.end();
     }
 
+    // First match at or after `from`: {offset, length}, or {npos, 0}. Needs set(..., true) for regex.
+    std::pair<std::size_t, std::size_t> find(std::string_view line, std::size_t from) const {
+        constexpr std::pair<std::size_t, std::size_t> none{std::string_view::npos, 0};
+        const std::string& t = spec_.text;
+        if (t.empty() || from > line.size()) return none;
+        if (spec_.regex) {
+            if (!compiled_) return none;
+            regmatch_t m{static_cast<regoff_t>(from), static_cast<regoff_t>(line.size())};
+            if (regexec(&re_, line.data(), 1, &m, REG_STARTEND) != 0) return none;
+            return {static_cast<std::size_t>(m.rm_so), static_cast<std::size_t>(m.rm_eo - m.rm_so)};
+        }
+        if (!spec_.icase) {
+            const void* p = memmem(line.data() + from, line.size() - from, t.data(), t.size());
+            return p ? std::pair{static_cast<std::size_t>(static_cast<const char*>(p) - line.data()), t.size()} : none;
+        }
+        auto eq = [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); };
+        const auto it = std::search(line.begin() + from, line.end(), t.begin(), t.end(), eq);
+        return it == line.end() ? none : std::pair{static_cast<std::size_t>(it - line.begin()), t.size()};
+    }
+
 private:
     void reset() {
         if (compiled_) regfree(&re_);
@@ -74,8 +95,30 @@ private:
     bool compiled_ = false;
 };
 
+// 2 = error (ERROR, FATAL, CRIT), 1 = warning (WARN), 0 = other. Looks at the first 200 bytes only.
+inline int line_level(std::string_view s) {
+    s = s.substr(0, 200);
+    int level = 0;
+    for (std::size_t i = 0; i + 4 <= s.size(); ++i) {
+        // Most bytes start none of the words: one predictable branch instead of a switch per byte.
+        if (s[i] != 'E' && s[i] != 'F' && s[i] != 'C' && s[i] != 'W') continue;
+        switch (s[i]) {
+            case 'E': if (s.compare(i, 5, "ERROR") == 0) return 2; break;
+            case 'F': if (s.compare(i, 5, "FATAL") == 0) return 2; break;
+            case 'C': if (s.compare(i, 4, "CRIT") == 0) return 2; break;
+            case 'W': if (s.compare(i, 4, "WARN") == 0) level = 1; break;
+        }
+    }
+    return level;
+}
+
 class LogDoc {
 public:
+    static constexpr std::size_t kBlock = 1024;  // lines per minimap block
+    struct Block {
+        std::uint32_t errors = 0, warnings = 0, matches = 0;
+    };
+
     // on_change runs on the worker thread after new lines or matches are published.
     explicit LogDoc(std::function<void()> on_change = {}, std::size_t chunk = 64u << 20)
         : on_change_(std::move(on_change)), chunk_(chunk) {}
@@ -123,8 +166,9 @@ public:
         fd_ = -1;
         starts_ = {0};
         end_ = size_ = 0;
-        matches_.clear();
-        tail_match_ = false;
+        blocks_.clear();
+        classified_ = 0;
+        clear_matches();
         filter_err_.clear();
     }
 
@@ -135,9 +179,7 @@ public:
             ++gen_;
             // Drop the old filter's results now, so nobody sees them as the new filter's.
             filtering_ = !spec_.text.empty();
-            matches_.clear();
-            tail_match_ = false;
-            filtered_upto_ = 0;
+            clear_matches();
             filter_err_.clear();
         }
         cv_.notify_all();
@@ -159,6 +201,17 @@ public:
     // Lines the filter has checked, out of line_count().
     std::size_t filtered_lines() const { return filtered_upto_; }
     const std::string& filter_error() const { return filter_err_; }
+    // First row of the match list whose line is >= line; match_count() if none.
+    std::size_t match_row_from(std::size_t line) const {
+        const std::size_t r = std::lower_bound(matches_.begin(), matches_.end(), line) - matches_.begin();
+        return r < matches_.size() || (tail_match_ && starts_.size() - 1 >= line) ? r : match_count();
+    }
+    bool is_match(std::size_t line) const {
+        const std::size_t r = match_row_from(line);
+        return r < match_count() && match(r) == line;
+    }
+    // Error/warning/match counts per kBlock complete lines, for the minimap and error jumps.
+    const std::vector<Block>& blocks() const { return blocks_; }
     std::uint64_t indexed_bytes() const { return end_; }
     std::uint64_t file_bytes() const { return size_; }
 
@@ -168,6 +221,7 @@ private:
         std::uint64_t gen_seen = ~std::uint64_t{0};
         std::vector<std::uint64_t> batch;
         std::vector<std::uint64_t> found;
+        std::vector<std::uint8_t> levels;
         std::unique_lock l(m_);
         while (!quit_) {
             bool changed = false;
@@ -175,9 +229,7 @@ private:
                 gen_seen = gen_;
                 filter_err_ = matcher.set(spec_);
                 filtering_ = matcher.active();
-                matches_.clear();
-                tail_match_ = false;
-                filtered_upto_ = 0;
+                clear_matches();
                 changed = true;
             }
             const std::uint64_t indexed = end_;  // only this thread writes it, so reading it unlocked below is safe
@@ -191,9 +243,9 @@ private:
                 l.lock();
                 starts_ = {0};
                 end_ = 0;
-                matches_.clear();
-                tail_match_ = false;
-                filtered_upto_ = 0;
+                blocks_.clear();
+                classified_ = 0;
+                clear_matches();
                 size_ = size;
                 l.unlock();
                 if (on_change_) on_change_();
@@ -207,8 +259,25 @@ private:
                     batch.push_back(p - data_ + 1);
                 l.lock();
                 starts_.insert(starts_.end(), batch.begin(), batch.end());
+                if (starts_.size() > 1) blocks_.resize((starts_.size() - 2) / kBlock + 1);
                 end_ = to;
                 size_ = size;
+                l.unlock();
+                changed = true;
+            }
+
+            // Count errors and warnings after indexing, so lines show up first.
+            const std::size_t complete_now = starts_.size() - 1;
+            if (classified_ < complete_now) {
+                const std::size_t from = classified_, to = std::min(complete_now, from + 200'000);
+                levels.clear();
+                for (std::size_t i = from; i < to; ++i) levels.push_back(static_cast<std::uint8_t>(line_level(line(i))));
+                l.lock();
+                for (std::size_t k = 0; k < levels.size(); ++k) {
+                    if (levels[k] == 2) ++blocks_[(from + k) / kBlock].errors;
+                    if (levels[k] == 1) ++blocks_[(from + k) / kBlock].warnings;
+                }
+                classified_ = to;
                 l.unlock();
                 changed = true;
             }
@@ -223,13 +292,14 @@ private:
                 l.lock();
                 if (gen_ == gen_seen) {  // otherwise these are for a filter nobody shows any more
                     matches_.insert(matches_.end(), found.begin(), found.end());
+                    for (const std::uint64_t i : found) ++blocks_[i / kBlock].matches;
                     filtered_upto_ = to;
                 }
                 l.unlock();
                 changed = true;
             }
             // The last line has no newline yet: check it now, and again once it is complete.
-            const bool caught_up = end_ == size && (!matcher.active() || filtered_upto_ == complete);
+            const bool caught_up = end_ == size && classified_ == complete && (!matcher.active() || filtered_upto_ == complete);
             const bool tail = caught_up && matcher.active() && starts_.back() < end_ && matcher.match(line(complete));
 
             l.lock();
@@ -244,6 +314,14 @@ private:
             }
             if (caught_up && gen_ == gen_seen && !quit_) cv_.wait_for(l, std::chrono::milliseconds(200));
         }
+    }
+
+    // Needs the lock.
+    void clear_matches() {
+        matches_.clear();
+        tail_match_ = false;
+        filtered_upto_ = 0;
+        for (Block& b : blocks_) b.matches = 0;
     }
 
     std::function<void()> on_change_;
@@ -263,6 +341,8 @@ private:
     std::uint64_t size_ = 0;                // file size last seen
     bool filtering_ = false;
     std::vector<std::uint64_t> matches_;    // matching complete lines, in order
+    std::vector<Block> blocks_;
+    std::size_t classified_ = 0;            // lines counted into blocks_
     bool tail_match_ = false;               // the unfinished last line matches
     std::size_t filtered_upto_ = 0;
     std::string filter_err_;

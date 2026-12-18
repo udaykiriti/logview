@@ -10,19 +10,25 @@ Filter them with text or regex, and follow them as they grow.</p>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
-<p align="center"><img src="docs/screenshot.png" alt="logview following a 2 million line log" width="100%"></p>
+<p align="center"><img src="docs/screenshot.png" alt="logview filtering a 2 million line log for timeouts; the minimap shows two bursts" width="100%"></p>
 
 ## Features
 
 - **Instant open**: the file is memory-mapped, not read. Lines are indexed in the background and
   only the rows on screen are drawn, so a multi-GB file scrolls as smoothly as a small one.
-- **Filter**: plain text, ignore case, or POSIX extended regex. Matching runs in the background and
-  results appear as they are found.
+- **Filter**: plain text, ignore case, or POSIX extended regex. Matching runs in the background,
+  results appear as they are found, and each match is highlighted in the line.
+- **Matches only, or in context**: show only matching lines, or every line with matches marked.
+  Double-click a match to see it in context.
+- **Minimap**: the whole file at a glance, with warnings, errors and matches drawn by density, so
+  bursts stand out. Click or drag it to jump.
+- **Jump**: F3 to the next match, Ctrl+E to the next error, Ctrl+G to any line. Instant on
+  multi-GB files.
 - **Follow**: new lines appear as the file grows (like `tail -f`). Scroll up to stop, press End to
   resume. A truncated file is re-read from the start.
-- ERROR / FATAL / CRIT lines in red, WARN in yellow. Double-click a line to copy it.
+- ERROR / FATAL / CRIT lines in red, WARN in yellow. Drop a file on the window to open it.
 
-On a 1.1 GB, 15 million line log: indexed in 0.2 s, plain-text filter 0.3 s, regex 1.3 s.
+On a 1.1 GB, 15 million line log: lines ready in 0.3 s, plain-text filter under 1 s, regex 1.3 s.
 
 ## Build
 
@@ -39,17 +45,22 @@ ctest --test-dir build
 
 ```sh
 ./build/logview /var/log/app.log
+./build/logview /var/log/app.log timeout   # start with a filter
 ```
 
 | Key | Action |
 |---|---|
 | Ctrl+F | Focus the filter |
+| F3 / Shift+F3 | Next / previous match |
+| Ctrl+E / Ctrl+Shift+E | Next / previous error |
+| Ctrl+G | Go to line |
+| Click, Ctrl+C | Select a line, copy it |
+| Double-click a match | Show it in context |
 | End | Follow the end of the file |
-| Double-click | Copy a line |
 
 ## Limits
 
-- Lines are drawn up to their first 4 KiB.
+- Lines are drawn up to their first 4 KiB; up to 64 matches per line are highlighted.
 - Log rotation by rename keeps showing the old file; reopen to see the new one.
 - Rotation by truncate (`copytruncate`) is handled, but a read racing the truncate can crash.
 
